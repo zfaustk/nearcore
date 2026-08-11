@@ -2655,3 +2655,53 @@ fn test_designated_validator_pulls_a_fallback_only_witness() {
     }
     assert!(requested, "designated validator did not pull the fallback-only witness");
 }
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn test_fallback_only_witness_retry_moves_to_another_producer() {
+    // Several producers per shard, so the producer asked can actually differ between rounds.
+    let (genesis, mut chain) = setup(8, 8);
+    let (block, chunk_header) = grow_chain_to_fallback_only_chunk(&mut chain, 100);
+    let state_witness = new_test_witness_for_chunk(&block, &chunk_header);
+    let producers = witness_producer_accounts(&chain, &block, &state_witness);
+    assert!(producers.len() > 1, "shard has {} producer, rotation cannot show", producers.len());
+    let requester = witness_validators(&chain, &block, &state_witness)
+        .into_iter()
+        .find(|validator| !producers.contains(validator))
+        .expect("a designated validator that does not produce the chunk");
+
+    let witness_id = SpiceDataIdentifier::Witness {
+        block_hash: *block.hash(),
+        shard_id: chunk_header.shard_id(),
+    };
+    let receiver_chain = new_chain(&chain, &genesis);
+    let (messages_sc, mut messages_rc) = unbounded_channel();
+    let mut actor = new_actor_for_account(messages_sc, &receiver_chain, &requester);
+
+    let mut asked_producers = |messages_rc: &mut UnboundedReceiver<OutgoingMessage>| {
+        let mut asked = Vec::new();
+        while let Ok(message) = messages_rc.try_recv() {
+            let OutgoingMessage::NetworkRequests {
+                request: NetworkRequests::SpicePartialDataRequest { request, producer },
+                ..
+            } = message
+            else {
+                continue;
+            };
+            if request.data_id == witness_id {
+                asked.push(producer);
+            }
+        }
+        asked
+    };
+
+    actor.handle(ProcessedBlock { block_hash: *block.hash() });
+    let on_arrival = asked_producers(&mut messages_rc);
+    assert_eq!(on_arrival.len(), 1, "the witness was not requested on arrival exactly once");
+
+    let mut fake_runner = FakeDelayedActionRunner::default();
+    actor.start_actor(&mut fake_runner);
+    let on_retry = asked_producers(&mut messages_rc);
+    assert_eq!(on_retry.len(), 1, "the tick did not retry the request exactly once");
+    assert_ne!(on_retry[0], on_arrival[0], "the retry asked the same producer again");
+}
