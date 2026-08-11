@@ -20,7 +20,7 @@ use near_async::messaging::IntoSender;
 use near_async::messaging::Sender;
 use near_async::time::Duration;
 use near_chain::Block;
-use near_chain::spice::all_stake_fallback::fallback_eligible;
+use near_chain::spice::all_stake_fallback::{fallback_eligible, is_fallback_only_chunk};
 use near_chain::spice::core::SpiceCoreReader;
 use near_chain::spice::core_writer_actor::ProcessedBlock;
 use near_chain::stateless_validation::metrics::PROCESS_CONTRACT_CODE_REQUEST_TIME;
@@ -508,12 +508,23 @@ impl SpiceDataDistributorActor {
                 let epoch_id = block.header().epoch_id();
                 let producers =
                     self.epoch_manager.get_epoch_chunk_producers_for_shard(epoch_id, *shard_id)?;
-                let validator_assignments = self.epoch_manager.get_chunk_validator_assignments(
-                    epoch_id,
+                // Pushed to nobody, so every validator pulls it instead. That exercises the pull
+                // path the rescue depends on while the network is still healthy.
+                let recipients = if is_fallback_only_chunk(
+                    self.epoch_manager.as_ref(),
+                    block.header(),
                     *shard_id,
-                    block.header().height(),
-                )?;
-                let recipients = validator_assignments.ordered_chunk_validators();
+                )? {
+                    Vec::new()
+                } else {
+                    self.epoch_manager
+                        .get_chunk_validator_assignments(
+                            epoch_id,
+                            *shard_id,
+                            block.header().height(),
+                        )?
+                        .ordered_chunk_validators()
+                };
                 (recipients, producers)
             }
         };
@@ -893,7 +904,9 @@ impl SpiceDataDistributorActor {
                 chunk_id.shard_id,
                 chunk_block.header().height(),
             )?;
-            if assignments.contains(me) {
+            // Designated validators normally get the witness pushed, so they take no part here.
+            // A fallback-only chunk is pushed to nobody, so they pull it like everyone else.
+            if assignments.contains(me) && !chunk_info.is_fallback_only {
                 continue;
             }
             let tracks_shard = self.shard_tracker.should_apply_chunk(
@@ -976,7 +989,9 @@ impl SpiceDataDistributorActor {
         {
             return Ok(());
         }
-        self.waiting_on_data.insert(id, HashMap::new());
+        self.waiting_on_data.insert(id.clone(), HashMap::new());
+        // Ask now instead of waiting for the next fetch tick, which is up to a second away.
+        self.request_data_from_one_producer(&id, me);
         Ok(())
     }
 
@@ -1070,8 +1085,8 @@ impl SpiceDataDistributorActor {
     }
 
     fn schedule_data_fetching(&mut self, ctx: &mut dyn DelayedActionRunner<Self>) {
-        self.request_waiting_on_data();
         self.request_round = self.request_round.wrapping_add(1);
+        self.request_waiting_on_data();
 
         ctx.run_later(
             "SpiceDataDistributorActor request waiting on data",
@@ -1092,30 +1107,35 @@ impl SpiceDataDistributorActor {
         let me = signer.validator_id();
         // TODO(spice): Stop waiting on witnesses past final certification head.
 
-        for (id, _data_parts) in &self.waiting_on_data {
-            let block = self
-                .chain_store
-                .get_block(id.block_hash())
-                .expect("block for which we wait on data should always be available");
-            let (_recipients, mut producers) = self.recipients_and_producers(&id, &block).expect(
-                "producers and recipients that we wait on data for should always be available",
-            );
-            assert!(!producers.contains(me));
-            assert!(!producers.is_empty());
-
-            // TODO(spice): Implement requesting only the parts we are still missing from random
-            // producers.
-            // TODO(spice): Request data only we know may be available. (For example based on
-            // execution and certification heads.)
-            let producer_index =
-                producer_index_to_request_from(producers.len(), id, me, self.request_round);
-            self.network_adapter.send(PeerManagerMessageRequest::NetworkRequests(
-                NetworkRequests::SpicePartialDataRequest {
-                    request: SpicePartialDataRequest { data_id: id.clone(), requester: me.clone() },
-                    producer: producers.swap_remove(producer_index),
-                },
-            ));
+        for id in self.waiting_on_data.keys() {
+            self.request_data_from_one_producer(id, me);
         }
+    }
+
+    /// Asks a single producer for `id`, picked by the current request round so retries rotate.
+    fn request_data_from_one_producer(&self, id: &SpiceDataIdentifier, me: &AccountId) {
+        let block = self
+            .chain_store
+            .get_block(id.block_hash())
+            .expect("block for which we wait on data should always be available");
+        let (_recipients, mut producers) = self
+            .recipients_and_producers(id, &block)
+            .expect("producers and recipients that we wait on data for should always be available");
+        assert!(!producers.contains(me));
+        assert!(!producers.is_empty());
+
+        // TODO(spice): Implement requesting only the parts we are still missing from random
+        // producers.
+        // TODO(spice): Request data only we know may be available. (For example based on
+        // execution and certification heads.)
+        let producer_index =
+            producer_index_to_request_from(producers.len(), id, me, self.request_round);
+        self.network_adapter.send(PeerManagerMessageRequest::NetworkRequests(
+            NetworkRequests::SpicePartialDataRequest {
+                request: SpicePartialDataRequest { data_id: id.clone(), requester: me.clone() },
+                producer: producers.swap_remove(producer_index),
+            },
+        ));
     }
 
     fn get_distribution_data(

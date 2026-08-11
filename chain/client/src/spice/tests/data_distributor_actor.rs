@@ -14,6 +14,7 @@ use near_async::test_utils::FakeDelayedActionRunner;
 use near_async::time::Clock;
 use near_chain::Block;
 use near_chain::ChainStoreAccess;
+use near_chain::spice::all_stake_fallback::is_fallback_only_chunk;
 use near_chain::spice::core::SpiceCoreReader;
 use near_chain::spice::core_writer_actor::{ProcessedBlock, SpiceCoreWriterActor};
 use near_chain::test_utils::{
@@ -2565,4 +2566,92 @@ fn test_contract_code_request_happy_path() {
     assert_eq!(decoded_contracts.len(), 1);
     assert_eq!(&*decoded_contracts[0].0, contract_bytes.as_slice());
     assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
+}
+
+// Grows the chain until a block carries a fallback-only chunk, returning that block and its header.
+fn grow_chain_to_fallback_only_chunk(
+    chain: &mut Chain,
+    bound: usize,
+) -> (Arc<Block>, ShardChunkHeader) {
+    for _ in 0..bound {
+        let block = produce_block(chain, &latest_block(chain));
+        let chunks = block.chunks();
+        let fallback_only = chunks.iter_raw().find(|chunk| {
+            is_fallback_only_chunk(chain.epoch_manager.as_ref(), block.header(), chunk.shard_id())
+                .unwrap()
+        });
+        if let Some(chunk_header) = fallback_only {
+            let chunk_header = chunk_header.clone();
+            return (block, chunk_header);
+        }
+    }
+    panic!("no fallback-only chunk within {bound} blocks");
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn test_fallback_only_witness_is_pushed_to_nobody() {
+    let (_genesis, mut chain) = setup(2, 2);
+    let (block, chunk_header) = grow_chain_to_fallback_only_chunk(&mut chain, 100);
+    let state_witness = new_test_witness_for_chunk(&block, &chunk_header);
+
+    let (messages_sc, mut messages_rc) = unbounded_channel();
+    let mut producers = witness_producer_accounts(&chain, &block, &state_witness)
+        .iter()
+        .map(|producer| new_actor_for_account(messages_sc.clone(), &chain, producer))
+        .collect_vec();
+    for producer in &mut producers {
+        producer.handle(SpiceDistributorStateWitness {
+            contract_accesses: HashSet::new(),
+            state_witness: state_witness.clone(),
+        })
+    }
+
+    let mut pushes = 0;
+    while let Ok(message) = messages_rc.try_recv() {
+        let OutgoingMessage::NetworkRequests {
+            request: NetworkRequests::SpicePartialData { recipients, .. },
+            ..
+        } = message
+        else {
+            continue;
+        };
+        assert!(recipients.is_empty(), "fallback-only witness was pushed to {recipients:?}");
+        pushes += 1;
+    }
+    assert!(pushes > 0, "no witness data was distributed at all");
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn test_designated_validator_pulls_a_fallback_only_witness() {
+    let (_genesis, mut chain) = setup(2, 2);
+    let (block, chunk_header) = grow_chain_to_fallback_only_chunk(&mut chain, 100);
+    let state_witness = new_test_witness_for_chunk(&block, &chunk_header);
+    let producers: HashSet<AccountId> =
+        witness_producer_accounts(&chain, &block, &state_witness).into_iter().collect();
+    let designated = witness_validators(&chain, &block, &state_witness)
+        .into_iter()
+        .find(|validator| !producers.contains(validator))
+        .expect("a designated validator that does not produce the chunk");
+
+    let (messages_sc, mut messages_rc) = unbounded_channel();
+    let mut actor = new_actor_for_account(messages_sc, &chain, &designated);
+    actor.handle(ProcessedBlock { block_hash: *block.hash() });
+
+    let witness_id = SpiceDataIdentifier::Witness {
+        block_hash: *block.hash(),
+        shard_id: chunk_header.shard_id(),
+    };
+    let mut requested = false;
+    while let Ok(message) = messages_rc.try_recv() {
+        if let OutgoingMessage::NetworkRequests {
+            request: NetworkRequests::SpicePartialDataRequest { request, .. },
+            ..
+        } = message
+        {
+            requested |= request.data_id == witness_id;
+        }
+    }
+    assert!(requested, "designated validator did not pull the fallback-only witness");
 }
