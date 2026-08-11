@@ -2678,7 +2678,7 @@ fn test_fallback_only_witness_retry_moves_to_another_producer() {
     let (messages_sc, mut messages_rc) = unbounded_channel();
     let mut actor = new_actor_for_account(messages_sc, &receiver_chain, &requester);
 
-    let mut asked_producers = |messages_rc: &mut UnboundedReceiver<OutgoingMessage>| {
+    let asked_producers = |messages_rc: &mut UnboundedReceiver<OutgoingMessage>| {
         let mut asked = Vec::new();
         while let Ok(message) = messages_rc.try_recv() {
             let OutgoingMessage::NetworkRequests {
